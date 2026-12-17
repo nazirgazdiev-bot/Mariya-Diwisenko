@@ -27,7 +27,7 @@ from mariya import Mariya
 from prodamus import ProdamusClient
 from sheets import SheetsClient
 from storage import SOURCE_TAGS, Storage
-from manual_access import claim_grants
+from manual_access import claim_grants, grant_lifetime, is_lifetime_grantee, lifetime_candidates
 
 load_dotenv()
 
@@ -38,6 +38,7 @@ MENU_PATH = os.environ.get("MENU_PATH", "menu.json")
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-5-5")
 LEARN_MODEL = os.environ.get("LEARN_MODEL", "claude-haiku-5-5")
 FREE_MARIYA_DAILY_LIMIT = 10
+LIFETIME_USERNAME = os.getenv("LIFETIME_GRANT_USERNAME", "").strip().lstrip("@").lower()
 MARIYA_DAILY_LIMIT_TEXT = (
     "Ты исчерпала дневной лимит — 10 обращений. Возвращайся завтра 💛"
 )
@@ -988,12 +989,17 @@ async def mark_paid(
         return False
 
     days = TIERS[tier]["days"]
-    if paid_until_override:
+    current = await storage.get_subscription(user_id)
+    if (current and current["status"] == "active" and current["paid_until"] is None
+            and (current["tier"] == "lifetime" or await asyncio.to_thread(
+                is_lifetime_grantee, storage.db_path, user_id
+            ))):
+        paid_until = None
+    elif paid_until_override:
         paid_until = paid_until_override
     else:
         # При досрочном продлении оставшиеся оплаченные дни не сгорают.
         base = now_utc()
-        current = await storage.get_subscription(user_id)
         current_until = (current or {}).get("paid_until")
         if current_until:
             try:
@@ -1009,7 +1015,7 @@ async def mark_paid(
                 )
         paid_until = (base + timedelta(days=days)).isoformat()
 
-    renewal_schedule = next_renewal_schedule(paid_until, 1)
+    renewal_schedule = next_renewal_schedule(paid_until, 1) if paid_until else None
     final_amount = amount if amount is not None else TIERS[tier]["price"]
     final_commission = commission_sum or 0
     processed = await storage.activate_payment(
@@ -1197,11 +1203,49 @@ async def sheets_sync_worker():
         await _sheets_write_dashboard()
         await asyncio.sleep(SHEETS_SYNC_INTERVAL)
 
+async def verify_lifetime(uid):
+    sub = await storage.get_subscription(str(uid))
+    if (sub and sub["status"] == "active" and sub["paid_until"] is None
+            and sub["funnel_next_at"] is None and sub["renewal_next_at"] is None
+            and await has_access(str(uid))):
+        log.info("LIFETIME_VERIFIED active=True expiry=None reminders=None")
+        return
+    log.warning("LIFETIME_VERIFICATION_FAILED")
+
+
+async def initialize_lifetime():
+    if not LIFETIME_USERNAME:
+        return
+    try:
+        bound, candidates = await asyncio.to_thread(lifetime_candidates, DB_PATH, LIFETIME_USERNAME)
+        if bound is not None:
+            await verify_lifetime(bound)
+            return
+        for uid in candidates:
+            chat = await bot.get_chat(int(uid))
+            if chat.type == "private" and chat.id == int(uid) and await asyncio.to_thread(
+                grant_lifetime, DB_PATH, uid, chat.username, LIFETIME_USERNAME
+            ):
+                await verify_lifetime(uid)
+                return
+        log.info("LIFETIME_PENDING awaiting private update")
+    except Exception as error:
+        log.warning("LIFETIME_SETUP_FAILED error=%s", type(error).__name__)
+
+
 class ManualAccessMiddleware(BaseMiddleware):
     async def __call__(self, handler, event, data):
         user = data.get("event_from_user")
         chat = data.get("event_chat")
         if storage and user and user.username and chat and chat.type == "private":
+            if user.username.lower() == LIFETIME_USERNAME and chat.id == user.id:
+                try:
+                    if await asyncio.to_thread(
+                        grant_lifetime, storage.db_path, user.id, user.username, LIFETIME_USERNAME
+                    ):
+                        await verify_lifetime(user.id)
+                except Exception as error:
+                    log.warning("LIFETIME_CLAIM_FAILED error=%s", type(error).__name__)
             await asyncio.to_thread(
                 claim_grants, storage.db_path, str(user.id), user.username,
                 next_renewal_schedule,
@@ -2000,6 +2044,7 @@ async def main():
         await asyncio.to_thread(reserve_november_access, DB_PATH)
     except Exception:
         log.exception("One-time access grant failed")
+    await initialize_lifetime()
     dp.message.outer_middleware(ManualAccessMiddleware())
     dp.callback_query.outer_middleware(ManualAccessMiddleware())
     mariya = Mariya(
