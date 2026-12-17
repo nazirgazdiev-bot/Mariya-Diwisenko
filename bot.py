@@ -2018,17 +2018,15 @@ async def handle_text(message: Message):
 
 # ─── Запуск ───────────────────────────────────────────────────────────────────
 
-def reserve_november_access(db_path):
+def reserve_three_month_access(db_path, username):
     from contextlib import closing
     from pathlib import Path
     import sqlite3
 
-    from manual_access import reserve_grants
+    from manual_access import normalize_username, reserve_grants
 
-    if now_utc() >= datetime(2026, 11, 12, 12, tzinfo=timezone.utc):
-        return
-    username = "pro100maaria"
-    batch = "pro100maaria-20261111-3m"
+    username = normalize_username(username)
+    batch = "3m-" + hashlib.sha256(username.encode()).hexdigest()[:20]
     database = Path(db_path).resolve(strict=True)
     with closing(sqlite3.connect(database, timeout=30)) as source:
         grant_table = source.execute(
@@ -2048,14 +2046,38 @@ def reserve_november_access(db_path):
 
     reserve_grants(str(database), batch, [{"username": username, "tier": "3m"}])
     with closing(sqlite3.connect(database, timeout=30)) as db:
-        tier, days, issued, until, claimed = db.execute(
-            "SELECT tier, days, issued_at, paid_until, claimed_at "
+        tier, days, issued, until, claimed, uid = db.execute(
+            "SELECT tier, days, issued_at, paid_until, claimed_at, user_id "
             "FROM manual_access_grants WHERE batch_id = ? AND username = ?",
             (batch, username),
         ).fetchone()
+        candidates = [row[0] for row in db.execute(
+            "SELECT user_id FROM clients WHERE lower(username)=?", (username,)
+        )]
     if tier != "3m" or days != 90 or datetime.fromisoformat(until) - datetime.fromisoformat(issued) != timedelta(days=90):
         raise RuntimeError("Access grant does not match requested duration")
-    log.info("MANUAL_GRANT_OK username=%s days=%s until=%s claimed=%s", username, days, until, bool(claimed))
+    log.info("GRANT_3M_RESERVED days=%s until=%s claimed=%s", days, until, bool(claimed))
+    return uid, candidates, until
+
+
+async def initialize_three_month_access():
+    username = os.getenv("GRANT_3M_USERNAME", "").strip().lstrip("@").lower()
+    if not username:
+        return
+    uid, candidates, until = await asyncio.to_thread(reserve_three_month_access, DB_PATH, username)
+    if not uid and until > now_utc().isoformat():
+        for candidate in candidates:
+            chat = await bot.get_chat(int(candidate))
+            if chat.type == "private" and chat.id == int(candidate) and (chat.username or "").lower() == username:
+                await asyncio.to_thread(claim_grants, DB_PATH, candidate, username, next_renewal_schedule)
+                uid = candidate
+                break
+    if not uid:
+        log.info("GRANT_3M_PENDING")
+        return
+    sub = await storage.get_subscription(str(uid))
+    if sub and sub["status"] == "active" and sub["paid_until"] and sub["paid_until"] >= until:
+        log.info("GRANT_3M_ACTIVE until=%s", sub["paid_until"])
 
 
 async def main():
@@ -2063,9 +2085,9 @@ async def main():
     storage = Storage(DB_PATH)
     await storage.init()
     try:
-        await asyncio.to_thread(reserve_november_access, DB_PATH)
-    except Exception:
-        log.exception("One-time access grant failed")
+        await initialize_three_month_access()
+    except Exception as error:
+        log.warning("GRANT_3M_CHECK_FAILED error=%s", type(error).__name__)
     await initialize_lifetime()
     dp.message.outer_middleware(ManualAccessMiddleware())
     dp.callback_query.outer_middleware(ManualAccessMiddleware())
