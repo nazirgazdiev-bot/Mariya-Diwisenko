@@ -99,11 +99,19 @@ def main_keyboard():
         resize_keyboard=True,
     )
 
+def recipe_navigation(back: str = "back:home"):
+    row = [InlineKeyboardButton(text="◀️ Назад", callback_data=back)]
+    if back != "back:home":
+        row.append(InlineKeyboardButton(text="🏠 В меню", callback_data="back:home"))
+    return row
+
+
 def categories_keyboard():
     buttons = [
         [InlineKeyboardButton(text=cat, callback_data=f"cat:{i}")]
         for i, cat in enumerate(CATEGORIES)
     ]
+    buttons.append(recipe_navigation())
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def subcategories_keyboard(cat_idx: int):
@@ -113,7 +121,7 @@ def subcategories_keyboard(cat_idx: int):
         [InlineKeyboardButton(text=sub, callback_data=f"sub:{cat_idx}:{j}")]
         for j, sub in enumerate(subcats)
     ]
-    buttons.append([InlineKeyboardButton(text="◀️ Назад", callback_data="back:main")])
+    buttons.append(recipe_navigation("back:main"))
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def recipes_keyboard(cat_idx: int, sub_idx: int):
@@ -135,7 +143,7 @@ def recipes_keyboard(cat_idx: int, sub_idx: int):
                     callback_data=f"rec:{rid}:{cat_idx}:{sub_idx}",
                 )
             ])
-    buttons.append([InlineKeyboardButton(text="◀️ Назад", callback_data=f"back:cat:{cat_idx}")])
+    buttons.append(recipe_navigation(f"back:cat:{cat_idx}"))
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 def recipe_keyboard(cat_idx: int, sub_idx: int, recipe_id: str | None = None, is_fav: bool = False):
@@ -145,7 +153,7 @@ def recipe_keyboard(cat_idx: int, sub_idx: int, recipe_id: str | None = None, is
             text="💛 В избранном" if is_fav else "⭐ В избранное",
             callback_data=f"fav:{'del' if is_fav else 'add'}:{recipe_id}",
         )])
-    rows.append([InlineKeyboardButton(text="◀️ Назад к списку", callback_data=f"back:sub:{cat_idx}:{sub_idx}")])
+    rows.append(recipe_navigation(f"back:sub:{cat_idx}:{sub_idx}"))
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 # ─── Фото рецептов ────────────────────────────────────────────────────────────
@@ -1535,6 +1543,13 @@ async def toggle_favorite(callback: CallbackQuery):
     recipe = RECIPES.get(recipe_id)
     if recipe:
         cat_idx, sub_idx = find_cat_sub_for_recipe(recipe)
+        # Один рецепт может быть в нескольких списках. Сохраняем исходный путь.
+        if callback.message.reply_markup:
+            for row in callback.message.reply_markup.inline_keyboard:
+                for button in row:
+                    parts = (button.callback_data or "").split(":")
+                    if len(parts) == 4 and parts[:2] == ["back", "sub"] and all(p.isdecimal() for p in parts[2:]):
+                        cat_idx, sub_idx = map(int, parts[2:])
         try:
             await callback.message.edit_reply_markup(
                 reply_markup=recipe_keyboard(cat_idx, sub_idx, recipe_id, is_fav)
@@ -1786,6 +1801,13 @@ async def handle_back(callback: CallbackQuery):
     if not await has_access(uid):
         await callback.answer()
         await send_tariff_card(callback.message.chat.id)
+        return
+    if callback.data == "back:home":
+        await callback.answer()
+        chat_id = callback.message.chat.id
+        await enter_recipe_mode(uid, chat_id)
+        sent = await bot.send_message(chat_id, "🏠 <b>Главное меню</b>", reply_markup=main_keyboard())
+        await storage.set_menu_message_ids(uid, [sent.message_id])
         return
     await storage.set_mariya_mode(uid, False)
     parts = callback.data.split(":")
