@@ -1,15 +1,19 @@
 import asyncio
 import functools
+import hashlib
 import html
 import json
 import logging
 import os
 import secrets
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import urlopen
 from datetime import datetime, timedelta, timezone
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.enums import ChatAction, ParseMode
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -75,12 +79,21 @@ CATEGORIES = list(STRUCTURE.keys())
 
 # ─── Клавиатуры ──────────────────────────────────────────────────────────────
 
+ASK_MARIA = "Спросить Марию"
+NEW_YEAR = "Новогодний сборник"
+NEW_YEAR_PDF = Path(DB_PATH).parent / "new-year-2026.pdf"
+NEW_YEAR_SHA256 = "18de94af2c961d03de3e26fa994532542214268e85fe890e955fe49342820746"
+_new_year_lock = asyncio.Lock()
+_new_year_file_id = None
+
+
 def main_keyboard():
     """Постоянное нижнее меню Telegram."""
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="🍽 Рецепты"), KeyboardButton(text="⭐ Избранное")],
-            [KeyboardButton(text="🤖 Спросить МарИИю")],
+            [KeyboardButton(text=ASK_MARIA)],
+            [KeyboardButton(text=NEW_YEAR)],
         ],
         resize_keyboard=True,
     )
@@ -385,7 +398,7 @@ PAID_TEXT = (
     "<b>Красотка, ты в деле! 🎉 Доступ открыт.</b>\n\n"
     "С чего советую начать:\n\n"
     "1️⃣ Загляни в «Рецепты» — полистай категории, сохрани в избранное что приглянулось\n\n"
-    "2️⃣ Нажми «Спросить МарИИю» и попроси собрать тебе рацион на день/неделю — "
+    "2️⃣ Нажми «Спросить Марию» и попроси собрать тебе рацион на день/неделю — "
     "просто напиши свою цель (любимые продукты, на что аллергия, свою цель и КБЖУ)\n\n"
     "<i>P.s. если не знаешь КБЖУ МарИИя также сможет рассчитать тебе его, просто напиши "
     "свой рост/вес, цель (похудение, набор) и желаемый вес, МарИИя высчитает КБЖУ "
@@ -1238,7 +1251,8 @@ async def cmd_start(message: Message):
         await message.answer(
             "👋 Привет! Это сборник полезных рецептов Марии Дивисенко.\n\n"
             "🍽 <b>Рецепты</b> — просматривать 250+ рецептов по категориям\n"
-            "🤖 <b>Спросить МарИИю</b> — AI-нутрициолог: рационы, расчёт КБЖУ, советы\n\n"
+            "🤖 <b>Спросить Марию</b> — AI-нутрициолог: рационы, расчёт КБЖУ, советы\n"
+            "🎄 <b>Новогодний сборник</b> — рецепты в PDF\n\n"
             "Выбирай что нужно 👇",
             reply_markup=main_keyboard(),
         )
@@ -1782,7 +1796,64 @@ async def handle_back(callback: CallbackQuery):
 
 # ─── МарИИя ───────────────────────────────────────────────────────────────────
 
-@dp.message(F.text == "🤖 Спросить МарИИю")
+def prepare_new_year_pdf():
+    if NEW_YEAR_PDF.is_file() and hashlib.sha256(NEW_YEAR_PDF.read_bytes()).hexdigest() == NEW_YEAR_SHA256:
+        return
+    query = urlencode({"public_key": os.environ.get("NEW_YEAR_DISK_URL", "")})
+    with urlopen("https://cloud-api.yandex.net/v1/disk/public/resources?" + query, timeout=30) as response:
+        items = json.load(response)["_embedded"]["items"]
+    url = next((item["file"] for item in items if item.get("sha256") == NEW_YEAR_SHA256), "")
+    if not url.startswith("https://"):
+        raise ValueError("PDF not found")
+    with urlopen(url, timeout=90) as response:
+        content = response.read(26_177_291)
+    if hashlib.sha256(content).hexdigest() != NEW_YEAR_SHA256:
+        raise ValueError("Invalid PDF checksum")
+    temp = NEW_YEAR_PDF.with_suffix(".pdf.part")
+    temp.write_bytes(content)
+    temp.replace(NEW_YEAR_PDF)
+
+
+async def ensure_new_year_pdf():
+    async with _new_year_lock:
+        try:
+            await asyncio.to_thread(prepare_new_year_pdf)
+        except Exception as error:
+            log.warning("NEW_YEAR_DOWNLOAD error=%s", type(error).__name__)
+            return False
+        log.info("NEW_YEAR_PDF_READY sha256=%s", NEW_YEAR_SHA256)
+        return True
+
+
+@dp.message(F.text == NEW_YEAR)
+@serialized_ui
+async def send_new_year(message: Message):
+    global _new_year_file_id
+    uid = str(message.from_user.id)
+    if not await has_access(uid):
+        await send_tariff_card(message.chat.id)
+        return
+    await delete_trigger_message(message)
+    await enter_recipe_mode(uid, message.chat.id)
+    try:
+        if _new_year_file_id:
+            try:
+                await bot.send_document(message.chat.id, _new_year_file_id)
+                return
+            except TelegramBadRequest:
+                _new_year_file_id = None
+        if not await ensure_new_year_pdf():
+            await message.answer("Сборник временно недоступен. Попробуй ещё раз чуть позже.")
+            return
+        document = FSInputFile(NEW_YEAR_PDF, filename=NEW_YEAR + ".pdf")
+        sent = await bot.send_document(message.chat.id, document, request_timeout=180)
+        _new_year_file_id = sent.document.file_id
+    except (OSError, TelegramAPIError, TimeoutError) as error:
+        log.warning("NEW_YEAR_PDF error=%s", type(error).__name__)
+        await message.answer("Не удалось отправить сборник. Попробуй ещё раз чуть позже.")
+
+
+@dp.message(F.text.in_({ASK_MARIA, "🤖 Спросить МарИИю"}))
 @serialized_ui
 async def mariya_intro(message: Message):
     uid = str(message.from_user.id)
@@ -1950,6 +2021,7 @@ async def main():
 
     log.info("Бот запущен")
     await asyncio.gather(
+        ensure_new_year_pdf(),
         run_polling_safe(),
         funnel_worker(),
         prodamus_webhook_server(),
